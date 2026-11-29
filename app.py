@@ -28,12 +28,14 @@ from cvzone.HandTrackingModule import HandDetector
 
 warnings.filterwarnings("ignore")
 
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # CONFIG
 # ─────────────────────────────────────────────────────────────────────────────
 MODEL_PATH      = "asl_mediapipe_rf.pkl"
 HOLD_THRESHOLD  = 1.0        # seconds to hold a sign before it registers
-MIN_CONFIDENCE  = 0.30       # ignore predictions below this confidence
+MIN_CONFIDENCE  = 0.10       # ignore predictions below this confidence
 HISTORY_MAX     = 3          # number of past sentences to show
 WINDOW_NAME     = "ASL – Sign Language Translator"
 
