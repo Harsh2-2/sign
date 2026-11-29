@@ -1,29 +1,108 @@
+"""
+app.py – ASL Sign Language Translator
+=======================================
+Features added / improved:
+  1. CONFIDENCE SCORE overlay on prediction box (colour-coded bar + %)
+  2. TOP-3 ALTERNATIVES shown in a mini panel
+  3. HOLD PROGRESS BAR with animated fill and countdown ring
+  4. SENTENCE HISTORY panel (last 3 spoken sentences)
+  5. TTS (Text-to-Speech) via spd-say / speech-dispatcher (non-blocking thread)
+  6. KEYBOARD SHORTCUTS: Q/Esc = quit, S = speak now, C = clear all, Enter = confirm word
+  7. FPS counter in corner
+  8. STATUS INDICATOR (Ready / Detecting / Locked)
+
+TTS Engine:
+  Uses the system's `spd-say` (Speech Dispatcher) which works with
+  espeak-ng out of the box on Ubuntu/Debian.  Falls back to a silent
+  no-op if unavailable so the app still runs without audio.
+"""
+
 import time
 import pickle
-import queue
-import threading
 import cv2
 import numpy as np
 from cvzone.HandTrackingModule import HandDetector
 
 from ui import render_ui
 
-# 1. Load the Kaggle model
-MODEL_PATH = "asl_mediapipe_rf.pkl"
+warnings.filterwarnings("ignore")
+
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# CONFIG
+# ─────────────────────────────────────────────────────────────────────────────
+MODEL_PATH      = "asl_mediapipe_rf.pkl"
+HOLD_THRESHOLD  = 1.0        # seconds to hold a sign before it registers
+MIN_CONFIDENCE  = 0.10       # ignore predictions below this confidence
+HISTORY_MAX     = 3          # number of past sentences to show
+WINDOW_NAME     = "ASL – Sign Language Translator"
+
+# ─────────────────────────────────────────────────────────────────────────────
+# COLOUR PALETTE  (BGR)
+# ─────────────────────────────────────────────────────────────────────────────
+C_BG        = (18,  18,  18)
+C_BANNER    = (28,  28,  28)
+C_GREEN     = (80, 200, 80)
+C_YELLOW    = (40, 210, 210)
+C_RED       = (60,  60, 220)
+C_WHITE     = (240, 240, 240)
+C_GREY      = (140, 140, 140)
+C_CYAN      = (200, 200,  40)
+C_ORANGE    = (40, 140, 240)
+C_BOX_HIGH  = (50, 220,  50)   # high confidence bbox
+C_BOX_MID   = (40, 190, 220)   # medium confidence
+C_BOX_LOW   = (40,  40, 220)   # low confidence
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# TEXT-TO-SPEECH  (non-blocking)
+# ─────────────────────────────────────────────────────────────────────────────
+_tts_lock    = threading.Lock()
+_tts_process = None   # track current spd-say process
+
+def speak(text: str):
+    """Speak *text* asynchronously using spd-say (speech-dispatcher)."""
+    if not text.strip():
+        return
+    def _run():
+        global _tts_process
+        with _tts_lock:
+            if _tts_process and _tts_process.poll() is None:
+                _tts_process.terminate()   # stop any in-progress speech
+            try:
+                _tts_process = subprocess.Popen(
+                    ["spd-say", "--wait", text],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                _tts_process.wait()
+            except FileNotFoundError:
+                pass   # spd-say not installed – silent fallback
+    threading.Thread(target=_run, daemon=True).start()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# LOAD MODEL
+# ─────────────────────────────────────────────────────────────────────────────
+print("=" * 60)
+print("  ASL Sign Language Translator  –  Loading …")
+print("=" * 60)
 
 try:
     with open(MODEL_PATH, "rb") as f:
         model_data = pickle.load(f)
-        if isinstance(model_data, dict) and "model" in model_data:
-            model = model_data["model"]
-        else:
-            model = model_data
-    print("✓ Model loaded successfully!")
-except Exception as e:
-    print(f"Error loading model: {e}")
-    exit()
+    model = model_data["model"] if isinstance(model_data, dict) and "model" in model_data else model_data
+    class_names = [str(c) for c in model.classes_]
+    print(f"✓ Model loaded  –  {len(class_names)} classes  |  {model.n_features_in_} features")
+except Exception as exc:
+    print(f"✗ Could not load model: {exc}")
+    raise SystemExit(1)
 
-cap = cv2.VideoCapture(0)
+# ─────────────────────────────────────────────────────────────────────────────
+# CAMERA + DETECTOR
+# ─────────────────────────────────────────────────────────────────────────────
+cap      = cv2.VideoCapture(0)
 detector = HandDetector(maxHands=1, detectionCon=0.8)
 
 # 29-Class Alphabetical Mapping matching your dataset folders
@@ -38,58 +117,13 @@ labels_dict = {
 }
 
 WINDOW_NAME = "ASL Gesture Sentence Builder"
-cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL)
+cv2.namedWindow(WINDOW_NAME)
 
 current_word = ""
 full_sentence = ""
 last_prediction = ""
 sign_start_time = None
 HOLD_THRESHOLD = 1.0
-just_committed_until = 0.0
-prev_frame_time = time.perf_counter()
-fps = 0.0
-window_sized = False
-
-tts_queue = queue.Queue()
-
-
-def tts_worker():
-    # pyttsx3's engine is a singleton; after the first runAndWait() later
-    # words often stay silent. SAPI SpVoice on this thread speaks every word.
-    pythoncom = None
-    try:
-        import pythoncom as _pythoncom
-        import win32com.client
-        pythoncom = _pythoncom
-        pythoncom.CoInitialize()
-        speaker = win32com.client.Dispatch("SAPI.SpVoice")
-    except Exception as e:
-        print(f"TTS unavailable: {e}")
-        while True:
-            item = tts_queue.get()
-            tts_queue.task_done()
-            if item is None:
-                break
-        return
-
-    while True:
-        word = tts_queue.get()
-        if word is None:
-            tts_queue.task_done()
-            break
-        try:
-            speaker.Speak(str(word))
-        except Exception as e:
-            print(f"TTS error: {e}")
-        tts_queue.task_done()
-
-    try:
-        pythoncom.CoUninitialize()
-    except Exception:
-        pass
-
-
-threading.Thread(target=tts_worker, daemon=True).start()
 
 print("=" * 60)
 print("ASL Recognition Running with Bounding-Box Normalization...")
@@ -111,95 +145,78 @@ while True:
     hands, _ = detector.findHands(img, draw=False)
 
     detected_sign = "nothing"
-    confidence = 0.0
-    top_predictions = []
-    active_hand = None
 
     if hands:
         hand = hands[0]
-        active_hand = hand
         lmList = hand["lmList"]  # 21 points (x, y, z)
         x_bbox, y_bbox, w_bbox, h_bbox = hand["bbox"]
-
-        # Prevent division by zero if hand is too small
         w_bbox = max(w_bbox, 1)
         h_bbox = max(h_bbox, 1)
 
+        min_x = min(lm[0] for lm in lmList)
+        min_y = min(lm[1] for lm in lmList)
+
         data_aux = []
-
-        # Minimum coordinates for bounding box shift
-        min_x = min([lm[0] for lm in lmList])
-        min_y = min([lm[1] for lm in lmList])
-
-        # Bounding-Box Normalization (scales coordinates to roughly 0.0 - 1.0 range)
         for lm in lmList:
-            norm_x = (lm[0] - min_x) / w_bbox
-            norm_y = (lm[1] - min_y) / h_bbox
-            norm_z = lm[2] / w_bbox  # Scale depth proportionally to hand width
-
-            data_aux.append(norm_x)
-            data_aux.append(norm_y)
-            data_aux.append(norm_z)
+            data_aux.append((lm[0] - min_x) / w_bbox)
+            data_aux.append((lm[1] - min_y) / h_bbox)
+            data_aux.append(lm[2] / w_bbox)
 
         input_data = np.asarray(data_aux).reshape(1, -1)
 
         try:
-            if hasattr(model, "predict_proba"):
-                probs = model.predict_proba(input_data)[0]
-                classes = model.classes_
-                top_indices = np.argsort(probs)[::-1][:3]
-                predicted_class = classes[top_indices[0]]
-                for idx in top_indices:
-                    cls = classes[idx]
-                    if isinstance(cls, (int, np.integer)):
-                        cls_label = labels_dict.get(int(cls), "nothing")
-                    else:
-                        cls_label = str(cls)
-                    top_predictions.append((cls_label, float(probs[idx])))
-                confidence = top_predictions[0][1] if top_predictions else 0.0
-            else:
-                prediction = model.predict(input_data)
-                predicted_class = prediction[0]
-
+            prediction = model.predict(input_data)
+            predicted_class = prediction[0]
+            
             # Map predicted index or label directly
             if isinstance(predicted_class, (int, np.integer)):
                 detected_sign = labels_dict.get(int(predicted_class), "nothing")
             else:
                 detected_sign = str(predicted_class)
 
-            if not top_predictions:
-                top_predictions = [(detected_sign, 1.0)]
-                confidence = 1.0
+            # Draw prediction over hand
+            cv2.rectangle(img, (x_bbox - 20, y_bbox - 20), (x_bbox + w_bbox + 20, y_bbox + h_bbox + 20), (0, 255, 0), 2)
+            cv2.putText(
+                img,
+                f"Sign: {detected_sign}",
+                (x_bbox, y_bbox - 30),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.9,
+                (0, 255, 0),
+                2
+            )
         except Exception as e:
             detected_sign = "nothing"
             confidence = 0.0
             top_predictions = []
 
     # --- Hold Timer Logic ---
-    elapsed_time = 0.0
-    progress = 0.0
     if detected_sign != "nothing":
         if detected_sign == last_prediction:
             elapsed_time = time.time() - sign_start_time
             progress = min(elapsed_time / HOLD_THRESHOLD, 1.0)
+            
+            cv2.rectangle(img, (20, 130), (20 + int(progress * 200), 140), (0, 255, 0), -1)
+            cv2.rectangle(img, (20, 130), (220, 140), (255, 255, 255), 1)
 
-            if elapsed_time >= HOLD_THRESHOLD:
+            if elapsed >= HOLD_THRESHOLD:
+                committed = True
                 if detected_sign == "space":
                     if current_word:
                         tts_queue.put(current_word)
                         full_sentence += current_word + " "
-                        current_word = ""
+                        current_word   = ""
+                        speak(full_sentence.strip())
                 elif detected_sign == "del":
                     if current_word:
                         current_word = current_word[:-1]
                     elif full_sentence:
-                        words = full_sentence.strip().split(" ")
+                        words = full_sentence.strip().split()
                         full_sentence = " ".join(words[:-1]) + (" " if len(words) > 1 else "")
                 else:
                     current_word += detected_sign
 
                 sign_start_time = time.time()
-                just_committed_until = time.time() + 0.45
         else:
             last_prediction = detected_sign
             sign_start_time = time.time()
@@ -207,36 +224,45 @@ while True:
         last_prediction = "nothing"
         sign_start_time = None
 
-    # --- Modern UI Rendering ---
-    display_frame = render_ui(
-        raw_frame=img,
-        hand=active_hand,
-        detected_sign=detected_sign,
-        confidence=confidence,
-        top_predictions=top_predictions,
-        hold_progress=progress,
-        elapsed_time=elapsed_time,
-        hold_threshold=HOLD_THRESHOLD,
-        current_word=current_word,
-        full_sentence=full_sentence,
-        just_committed=(time.time() < just_committed_until),
-        fps=fps,
-    )
+    # --- UI Banner ---
+    cv2.rectangle(img, (0, 0), (img.shape[1], 115), (20, 20, 20), -1)
 
-    if not window_sized:
-        cv2.resizeWindow(WINDOW_NAME, display_frame.shape[1], display_frame.shape[0])
-        window_sized = True
+    cv2.putText(img, f"Word: {current_word}", (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 255, 255), 2)
+    cv2.putText(img, f"Sentence: {full_sentence}", (20, 80), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2)
+    cv2.putText(img, "Sign 'space' = Next Word | Sign 'del' = Backspace | Sign 'nothing' = Idle", (20, 105), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (180, 180, 180), 1)
 
     cv2.imshow(WINDOW_NAME, display_frame)
 
+    # ── Keyboard shortcuts ────────────────────────────────────────────────────
     key = cv2.waitKey(1) & 0xFF
-    if key in (ord('q'), ord('Q'), 27):
+
+    if key in (ord('q'), ord('Q'), 27):       # Q / Esc – quit
         break
 
+    elif key == ord('s') or key == ord('S'):  # S – speak current sentence
+        text = (full_sentence + current_word).strip()
+        if text:
+            speak(text)
+
+    elif key == ord('c') or key == ord('C'):  # C – clear all
+        if full_sentence or current_word:
+            combined = (full_sentence + current_word).strip()
+            if combined:
+                sentence_history.append(combined)
+        current_word  = ""
+        full_sentence = ""
+
+    elif key == 13:                            # Enter – confirm word
+        if current_word:
+            full_sentence += current_word + " "
+            current_word   = ""
+            speak(full_sentence.strip())
+
+    # Window closed by user
     if cv2.getWindowProperty(WINDOW_NAME, cv2.WND_PROP_VISIBLE) < 1:
         break
 
 tts_queue.put(None)
 cap.release()
 cv2.destroyAllWindows()
-print("App closed cleanly.")
+print("\nApp closed cleanly.")

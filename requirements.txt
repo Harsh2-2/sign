@@ -1,20 +1,25 @@
+# ASL Sign Language Translator – Dependencies
+# Install with:  .venv/bin/pip install -r requirements.txt
+
+# Core computer vision & hand tracking
 opencv-python==4.11.0.86
 opencv-contrib-python==4.11.0.86
-numpy==1.26.4
 cvzone==2.0.0
 mediapipe==0.10.14
+
+# Numerical / ML
+numpy==1.26.4
 scikit-learn==1.9.1
-protobuf==4.25.9
-pillow==12.3.0
-absl-py==2.5.0
-attrs==26.1.0
-sounddevice==0.5.6
-joblib==1.6.0
 scipy==1.17.1
+joblib==1.6.0
 threadpoolctl==3.7.0
+
+# Visualisation (evaluation script)
 matplotlib==3.11.2
-jax==0.7.1
-jaxlib==0.7.1
+
+# MediaPipe / protobuf deps
+protobuf==4.25.9
+absl-py==2.5.0
 flatbuffers==25.12.19
 ml_dtypes==0.5.4
 opt_einsum==3.4.0
@@ -30,4 +35,3 @@ python-dateutil==2.9.0.post0
 six==1.17.0
 narwhals==2.26.0
 cloudpickle==3.1.2
-pyttsx3==2.99
